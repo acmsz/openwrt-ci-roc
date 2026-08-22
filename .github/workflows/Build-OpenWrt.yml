@@ -27,6 +27,14 @@ on:
       release_summary:
         required: true
         type: string
+      dated_release_prefix:
+        required: false
+        type: string
+        default: ''
+      keep_releases:
+        required: false
+        type: number
+        default: 3
       remove_sqm_scripts_nss:
         required: false
         type: boolean
@@ -310,7 +318,16 @@ jobs:
         cd "$OPENWRT_PATH"/bin/targets/*/*
         cp "$OPENWRT_PATH/.config" "$ARTIFACT_PREFIX.config"
         mv config.buildinfo "$ARTIFACT_PREFIX.config.buildinfo"
-        mv "$MANIFEST_FILE" "$ARTIFACT_PREFIX.manifest"
+        shopt -s nullglob
+        manifest_files=( *.manifest )
+        if [ ${#manifest_files[@]} -eq 0 ]; then
+          echo "Error: no .manifest file found under bin/targets/<target>/<subtarget>" >&2
+          exit 1
+        fi
+        if [ ${#manifest_files[@]} -gt 1 ]; then
+          echo "Warning: multiple .manifest files present, keeping the first: ${manifest_files[*]}" >&2
+        fi
+        mv "${manifest_files[0]}" "$ARTIFACT_PREFIX.manifest"
         case "$PACKAGE_EXTENSION" in
           apk | ipk) ;;
           *)
@@ -371,14 +388,25 @@ jobs:
         name: ${{ needs.Build.outputs.artifact_name }}
         path: artifacts/firmware
 
+    - name: Resolve Release Tag(生成发布标签)
+      id: release_tag
+      run: |
+        prefix="${{ inputs.dated_release_prefix }}"
+        if [ -n "$prefix" ]; then
+          tag="${prefix}$(date +%Y-%m-%d)"
+        else
+          tag="${{ inputs.firmware_tag }}"
+        fi
+        echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
     - name: Upload Firmware To Release(发布固件)
       uses: ncipollo/release-action@v1
       with:
-        name: ${{ inputs.firmware_tag }}
+        name: ${{ steps.release_tag.outputs.tag }}
         allowUpdates: true
         replacesArtifacts: true
         artifactErrorsFailBuild: true
-        tag: ${{ inputs.firmware_tag }}
+        tag: ${{ steps.release_tag.outputs.tag }}
         token: ${{ github.token }}
         artifacts: artifacts/firmware/*
         body: |
@@ -388,12 +416,27 @@ jobs:
           - 💻 这是 ${{ inputs.firmware_tag }} 平台使用的 OpenWrt 固件
           - ⚽ 固件源码: ${{ inputs.repo_url }}
           - 💝 源码分支: ${{ inputs.repo_branch }}
-          - 🌐 默认地址: **192.168.2.1**
+          - 🌐 默认地址: **192.168.3.1**
           - 🔑 默认密码: none
           ### 🧊 固件版本
           - 固件内核版本：**${{ needs.Build.outputs.version_kernel }}**
           - 固件编译前最后一次➦[主源码](${{ inputs.repo_url }})更新记录
           - ${{ needs.Build.outputs.version_info }}
+
+    - name: Prune Old Releases(保留最近发布)
+      if: ${{ inputs.dated_release_prefix != '' }}
+      env:
+        GH_TOKEN: ${{ github.token }}
+        KEEP: ${{ inputs.keep_releases }}
+        PREFIX: ${{ inputs.dated_release_prefix }}
+      run: |
+        gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName,createdAt |
+          jq -r --arg prefix "$PREFIX" --argjson keep "$KEEP" \
+            '[.[] | select(.tagName | startswith($prefix))] | sort_by(.createdAt) | reverse | .[$keep:] | .[].tagName' |
+          while read -r tag; do
+            [ -n "$tag" ] || continue
+            gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag || echo "::warning::Unable to delete release $tag."
+          done
 
   Cleanup:
     runs-on: ubuntu-24.04
